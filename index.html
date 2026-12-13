@@ -1,0 +1,309 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="SpeedCars">
+<title>SpeedCars</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#2b7a3d;font-family:-apple-system,"Apple SD Gothic Neo",sans-serif;touch-action:none;-webkit-user-select:none;user-select:none}
+  canvas{display:block;width:100%;height:100%}
+  #panel{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3vh;color:#fff;text-align:center;background:rgba(20,33,61,.85);padding:4vw}
+  #panel[hidden]{display:none}
+  h1{margin:0;font-size:8vw}
+  p{margin:0;font-size:2.6vw;line-height:1.5}
+  button{font:inherit;font-size:4vw;font-weight:800;border:0;border-radius:99px;padding:2vh 6vw;background:#ffca3a;color:#14213d}
+  button:disabled{opacity:.5}
+  #msg{color:#ffca3a;min-height:1.5em}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="panel">
+  <h1>🏎️ SpeedCars</h1>
+  <p>몸을 왼쪽, 오른쪽으로 움직여 운전해요<br>🌿 나뭇가지와 🚗 다른 자동차를 피해요!<br>⚡ 터보를 먹으면 슝~ 빨라지고 안 부딪혀요</p>
+  <button id="start" disabled>준비 중…</button>
+  <p id="msg"></p>
+</div>
+<script type="module">
+const VER = '0.10.14';
+const CDN = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${VER}`;
+const MODEL = 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task';
+
+const ROUND = 60;          // 한 판 길이(초)
+const TURBO = 4;           // 터보 지속 시간(초)
+const LANES = 3;
+const PLAYER = ['#4cc9f0','#ff5d8f'];   // 왼쪽, 오른쪽 아이
+const OTHER = ['#ffca3a','#b388ff','#ff924c','#f1f3f5'];
+// 화면(거울) 가로 위치 0~1 중에서, 몸이 center ± reach 를 움직이면 도로 끝에서 끝까지 간다
+const STEER = { 1:[{center:.5, reach:.2}], 2:[{center:.28, reach:.12},{center:.72, reach:.12}] };
+
+const canvas = document.getElementById('c'), g = canvas.getContext('2d');
+const panel = document.getElementById('panel'), btn = document.getElementById('start'), msg = document.getElementById('msg');
+const video = Object.assign(document.createElement('video'), {playsInline:true, muted:true});
+
+let W=0, H=0, dpr=1;
+function resize(){ dpr=Math.min(devicePixelRatio||1,2); W=innerWidth; H=innerHeight; canvas.width=W*dpr; canvas.height=H*dpr; }
+addEventListener('resize', resize); resize();
+
+let landmarker=null, people=[], cars=[], state='idle', stateAt=0, endsAt=0, lastVideoTime=-1, lastFrame=performance.now(), handsUpSince=0, audio=null;
+
+function beep(freq, dur=.12, type='triangle', delay=0, slide=1.6){
+  if(!audio) return;
+  const t=audio.currentTime+delay, o=audio.createOscillator(), v=audio.createGain();
+  o.type=type; o.frequency.setValueAtTime(freq,t); o.frequency.exponentialRampToValueAtTime(freq*slide,t+dur);
+  v.gain.setValueAtTime(.22,t); v.gain.exponentialRampToValueAtTime(.001,t+dur);
+  o.connect(v).connect(audio.destination); o.start(t); o.stop(t+dur);
+}
+
+async function load(){
+  try{
+    const vision = await import(`${CDN}/vision_bundle.mjs`);
+    const files = await vision.FilesetResolver.forVisionTasks(`${CDN}/wasm`);
+    const make = delegate => vision.PoseLandmarker.createFromOptions(files, {
+      baseOptions:{modelAssetPath:MODEL, delegate}, runningMode:'VIDEO', numPoses:2 });
+    landmarker = await make('GPU').catch(()=>make('CPU'));
+    btn.disabled=false; btn.textContent='시작하기';
+  }catch(e){
+    btn.textContent='불러오기 실패';
+    msg.textContent='인터넷 연결을 확인하고 새로고침해 주세요.';
+    console.error(e);
+  }
+}
+
+async function startCamera(){
+  if(video.srcObject && video.srcObject.getTracks().every(t=>t.readyState==='live')){ await video.play(); return; }
+  video.srcObject = await navigator.mediaDevices.getUserMedia({audio:false, video:{facingMode:'user', width:{ideal:1280}, height:{ideal:720}}});
+  await video.play();
+}
+
+// 준비(3초) → 달리기 → 결과
+function ready(){
+  state='ready'; stateAt=performance.now(); cars=[]; handsUpSince=0; panel.hidden=true;
+  [0,1,2].forEach(i=>beep(440,.15,'square',i,1));
+}
+
+function makeCar(i){
+  return {color:PLAYER[i], x:.5, target:.5, items:[], bits:[], meters:0, scroll:0, nextWave:.3, waves:0,
+    turboUntil:0, safeUntil:0, slowUntil:0, say:'', sayUntil:0, lastFree:1};
+}
+
+function start(now){
+  const n = people.length>1 ? 2 : 1;
+  cars = Array.from({length:n}, (_,i)=>makeCar(i));
+  state='play'; endsAt=now+ROUND*1000; beep(880,.4,'square',0,1);
+}
+
+btn.onclick = async ()=>{
+  audio ??= new (window.AudioContext||window.webkitAudioContext)();
+  audio.resume();
+  try{ await startCamera(); }
+  catch(e){ msg.textContent='카메라를 켤 수 없어요. 설정에서 카메라를 허용해 주세요.'; return; }
+  navigator.wakeLock?.request('screen').catch(()=>{});
+  ready();
+};
+
+function detect(now){
+  if(!landmarker || video.readyState<2 || video.currentTime===lastVideoTime) return;
+  lastVideoTime=video.currentTime;
+  const res=landmarker.detectForVideo(video, now);
+  people = res.landmarks.map(lm=>{
+    const at = i => ({y:lm[i].y, ok:(lm[i].visibility??1)>.5});
+    return {x:1-(lm[11].x+lm[12].x)/2, nose:at(0), lw:at(15), rw:at(16)};
+  }).sort((a,b)=>a.x-b.x);
+}
+
+function steer(){
+  const n=cars.length;
+  cars.forEach((c,i)=>{
+    const s=STEER[n][i];
+    // 둘이 할 때 한 명만 보이면, 그 아이가 서 있는 쪽 자동차만 움직인다
+    const p = n===1 ? people[0] : people.length>1 ? people[i===0?0:people.length-1] : people.find(q=>(q.x<.5)===(i===0));
+    if(p) c.target=Math.max(0,Math.min(1,.5+(p.x-s.center)/(s.reach*2)));
+  });
+}
+
+// 도로 좌표: x는 0~1(도로 폭), y는 0(위)~1(아래, 화면 높이 기준)
+const CAR_Y=.8;
+const laneX = l => (l+.5)/LANES;
+
+function spawnWave(c){
+  c.waves++;
+  // 항상 한 차선 이상 비우고, 빈 차선은 바로 옆까지만 옮겨 간다
+  const free = Math.max(0, Math.min(LANES-1, c.lastFree + (Math.random()*3|0) - 1));
+  c.lastFree=free;
+  const others=[0,1,2].filter(l=>l!==free).sort(()=>Math.random()-.5);
+  const count = c.waves>6 && Math.random()<.35 ? 2 : 1;
+  for(const l of others.slice(0,count)){
+    const kind = Math.random()<.5 ? 'branch' : 'car';
+    c.items.push({kind, x:laneX(l), y:-.15, color:OTHER[Math.random()*OTHER.length|0], tilt:(Math.random()-.5)*.5});
+  }
+  if(c.waves%5===3) c.items.push({kind:'turbo', x:laneX(free), y:-.15});
+}
+
+function say(c,t,now){ c.say=t; c.sayUntil=now+900; }
+
+function hit(c,it,now){
+  if(it.kind==='turbo'){
+    it.dead=true; c.turboUntil=now+TURBO*1000; say(c,'터보!! ⚡',now);
+    [392,523,659,1046].forEach((f,i)=>beep(f,.15,'sawtooth',i*.07)); return;
+  }
+  if(now<c.turboUntil){ it.flyX=it.x<c.x?-1.6:1.6; say(c,'슝~!',now); beep(500,.15,'square'); return; }
+  if(now<c.safeUntil) return;
+  it.dead=true; c.safeUntil=now+1500; c.slowUntil=now+1200;
+  say(c, it.kind==='branch'?'바스락! 🌿':'쿵! 🚗', now);
+  burst(c, it.kind==='branch'?'#8d5524':it.color);
+  beep(it.kind==='branch'?220:110, .3, 'sawtooth', 0, .5);
+}
+
+function burst(c,color){
+  for(let i=0;i<14;i++){ const a=i/14*Math.PI*2, s=.3+Math.random()*.4;
+    c.bits.push({x:c.x,y:CAR_Y,vx:Math.cos(a)*s,vy:Math.sin(a)*s*.6,life:.6,color}); }
+}
+
+function update(dt, now){
+  if(state==='ready'){ if(now-stateAt>3000) start(now); return; }
+  if(state==='play'){
+    steer();
+    const ramp = 1 + .3*(1-(endsAt-now)/(ROUND*1000));   // 조금씩 빨라진다
+    for(const c of cars){
+      const turbo=now<c.turboUntil;
+      const speed = .42*ramp*(turbo?2: now<c.slowUntil?.45:1);   // 화면 높이/초
+      c.x += (c.target-c.x)*Math.min(1,dt*9);
+      const dy=speed*dt;
+      c.scroll+=dy; c.meters+=dy*40; c.nextWave-=dy;
+      if(c.nextWave<=0){ spawnWave(c); c.nextWave=.72; }
+      for(const it of c.items){
+        it.y += dy;
+        if(it.flyX) it.x+=it.flyX*dt;
+        // 판정은 보이는 것보다 작게 (아이에게 너그럽게)
+        else if(Math.abs(it.y-CAR_Y)<.1 && Math.abs(it.x-c.x)<(it.kind==='turbo'?.24:.2)) hit(c,it,now);
+      }
+      c.items=c.items.filter(it=>!it.dead && it.y<1.2);
+    }
+    if(now>=endsAt){ state='done'; stateAt=now; [523,659,784,1046].forEach((f,i)=>beep(f,.25,'triangle',i*.18)); }
+  } else if(state==='done' && now-stateAt>3000){
+    // 두 손을 머리 위로 1초 들면 다시 시작
+    const up = people.some(p=>p.lw.ok&&p.rw.ok&&p.lw.y<p.nose.y&&p.rw.y<p.nose.y);
+    if(!up) handsUpSince=0; else if(!handsUpSince) handsUpSince=now; else if(now-handsUpSince>1000) ready();
+  }
+  for(const c of cars){
+    for(const s of c.bits){ s.x+=s.vx*dt; s.y+=s.vy*dt; s.vy+=.8*dt; s.life-=dt; }
+    c.bits=c.bits.filter(s=>s.life>0);
+  }
+}
+
+function text(t,x,y,size,color='#fff'){
+  g.font=`900 ${size}px -apple-system,"Apple SD Gothic Neo",sans-serif`; g.textAlign='center'; g.textBaseline='middle';
+  g.lineWidth=size*.16; g.lineJoin='round'; g.strokeStyle='#14213d'; g.strokeText(t,x,y); g.fillStyle=color; g.fillText(t,x,y);
+}
+function circle(x,y,r,color){ g.fillStyle=color; g.beginPath(); g.arc(x,y,r,0,7); g.fill(); }
+function box(x,y,w,h,r,color){ g.fillStyle=color; g.beginPath(); g.roundRect(x,y,w,h,r); g.fill(); }
+
+function drawCar(x,y,w,color,facingDown){
+  const h=w*1.55;
+  g.save(); g.translate(x,y); if(facingDown) g.rotate(Math.PI);
+  for(const sx of [-.56,.36]) for(const sy of [-.36,.16]) box(sx*w,sy*h,w*.2,h*.22,w*.07,'#111');
+  box(-w/2,-h/2,w,h,w*.3,color);
+  box(-w*.34,-h*.18,w*.68,h*.22,w*.1,'#1d3557');          // 앞 유리
+  box(-w*.3,h*.2,w*.6,h*.12,w*.07,'#1d3557');             // 뒤 유리
+  circle(-w*.28,-h*.42,w*.09,'#fff3b0'); circle(w*.28,-h*.42,w*.09,'#fff3b0');
+  g.restore();
+}
+
+function drawBranch(x,y,w,tilt){
+  g.save(); g.translate(x,y); g.rotate(tilt); g.lineCap='round';
+  g.strokeStyle='#6f4518';
+  for(const [x1,y1,x2,y2,t] of [[-.6,0,.6,0,.17],[-.2,0,-.42,-.3,.09],[.1,0,.3,.32,.09],[.22,0,.46,-.26,.08]]){
+    g.lineWidth=w*t; g.beginPath(); g.moveTo(x1*w,y1*w); g.lineTo(x2*w,y2*w); g.stroke();
+  }
+  for(const [lx,ly,a] of [[-.45,-.34,-.8],[.33,.36,.7],[.5,-.3,-.5],[.62,.02,.1],[-.62,.04,.4]]){
+    g.fillStyle='#70e000'; g.beginPath(); g.ellipse(lx*w,ly*w,w*.15,w*.08,a,0,7); g.fill();
+  }
+  g.restore();
+}
+
+function drawRoad(c,i,area,now){
+  const rw=Math.min(area.w*.82, H*.72), x0=area.x+(area.w-rw)/2, cw=rw/LANES*.56;
+  const turbo=now<c.turboUntil;
+  g.save(); g.beginPath(); g.rect(area.x,0,area.w,H); g.clip();
+  // 길가 나무
+  for(let k=0;k<6;k++){ const ty=((k/6+c.scroll)%1)*(H*1.2)-H*.1;
+    for(const tx of [x0-rw*.09, x0+rw*1.09]){ circle(tx,ty,rw*.05,'#1b5e20'); circle(tx-rw*.012,ty-rw*.012,rw*.028,'#43a047'); } }
+  g.fillStyle='#4a4e57'; g.fillRect(x0,0,rw,H);
+  const stripe=H*.16, off=(c.scroll*H)%stripe;
+  for(let y=off-stripe;y<H;y+=stripe){
+    for(let l=1;l<LANES;l++) box(x0+rw*l/LANES-rw*.008,y,rw*.016,stripe*.5,4,'#fff');
+    for(const ex of [x0-rw*.025, x0+rw]){ g.fillStyle='#e63946'; g.fillRect(ex,y,rw*.025,stripe/2); g.fillStyle='#fff'; g.fillRect(ex,y+stripe/2,rw*.025,stripe/2); }
+  }
+  for(const it of c.items){
+    const x=x0+it.x*rw, y=it.y*H;
+    if(it.kind==='car') drawCar(x,y,cw,it.color,true);
+    else if(it.kind==='branch') drawBranch(x,y,cw*1.15,it.tilt);
+    else { circle(x,y,cw*.55*(1+.1*Math.sin(now/90)),'#ffea00'); text('⚡',x,y,cw*.62); }
+  }
+  const x=x0+c.x*rw, y=CAR_Y*H;
+  if(turbo){
+    for(const sx of [-.22,.22]){ g.fillStyle='#ff6d00'; g.beginPath(); g.moveTo(x+(sx-.14)*cw,y+cw*.72); g.lineTo(x+(sx+.14)*cw,y+cw*.72); g.lineTo(x+sx*cw,y+cw*(1.4+.25*Math.random())); g.fill(); }
+    circle(x,y,cw*.98,'rgba(255,234,0,.3)');
+  }
+  if(!(now<c.safeUntil && !turbo && (now/120|0)%2)) drawCar(x,y,cw,c.color,false);
+  for(const s of c.bits){ g.globalAlpha=Math.max(0,s.life/.6); circle(x0+s.x*rw,s.y*H,7,s.color); } g.globalAlpha=1;
+  const u=Math.min(H, area.w);
+  text(`${Math.floor(c.meters)} m`, area.x+area.w/2, H*.07, u*.085, c.color);
+  if(state==='play' && now<c.sayUntil) text(c.say, area.x+area.w/2, H*.4, u*.1, '#ffca3a');
+  g.restore();
+}
+
+// 아이가 자기 모습을 볼 수 있게 작은 거울 화면
+function drawMirror(){
+  if(video.readyState<2) return;
+  const big = state==='ready';
+  // 둘이 할 때는 두 도로 사이 아래쪽에 작게 (자동차를 가리지 않게)
+  const two=cars.length>1, w=W*(big?.5:two?.14:.2), h=w*(video.videoHeight||9)/(video.videoWidth||16);
+  const x=big||two?(W-w)/2:W-w-10, y=big?(H-h)/2:H-h-10;
+  g.save(); g.translate(x+w,y); g.scale(-1,1); g.drawImage(video,0,0,w,h); g.restore();
+  g.lineWidth=4; g.strokeStyle='#fff'; g.strokeRect(x,y,w,h);
+  people.slice(0,2).forEach((p,i)=>circle(x+p.x*w, y+h-12, 10, PLAYER[i]));
+}
+
+function draw(now){
+  g.setTransform(dpr,0,0,dpr,0,0);
+  g.fillStyle='#2b7a3d'; g.fillRect(0,0,W,H);
+  const u=Math.min(W,H);
+  cars.forEach((c,i)=>drawRoad(c,i,{x:W*i/cars.length, w:W/cars.length},now));
+  if(cars.length>1){ g.fillStyle='#fff'; g.fillRect(W/2-3,0,6,H); }
+  if(state==='idle') return;
+  if(state!=='done') drawMirror();
+  if(state==='ready'){
+    text(String(Math.max(1,3-Math.floor((now-stateAt)/1000))), W/2, H*.14, u*.2, '#ffca3a');
+    text(people.length>1?'두 명이 달려요!':people.length?'한 명이 달려요!':'몸을 보여 주세요!', W/2, H*.9, u*.08);
+  } else if(state==='play'){
+    text(`⏰ ${Math.max(0,Math.ceil((endsAt-now)/1000))}`, cars.length>1?W/2:W*.9, cars.length>1?H*.17:u*.09, u*.08);
+    if(!people.length) text('뒤로 가서 몸을 보여 주세요!', W/2, H*.55, u*.065, '#ffca3a');
+  } else {
+    g.fillStyle='rgba(20,33,61,.75)'; g.fillRect(0,0,W,H);
+    const total=cars.reduce((s,c)=>s+Math.floor(c.meters),0);
+    text('🏁 참 잘했어요! 🏁', W/2, H*.3, u*.11);
+    text(cars.length>1?`함께 ${total} m`:`${total} m`, W/2, H*.5, u*.15, '#ffca3a');
+    if(now-stateAt>3000) text('두 손을 번쩍 들면 한 번 더!', W/2, H*.72, u*.065);
+  }
+}
+
+function loop(now){
+  const dt=Math.min(.05,(now-lastFrame)/1000); lastFrame=now;
+  if(state!=='idle'){ detect(now); update(dt,now); }
+  draw(now);
+  requestAnimationFrame(loop);
+}
+
+// 다른 앱에 갔다 오면 카메라를 다시 켠다
+document.addEventListener('visibilitychange', ()=>{ if(!document.hidden && state!=='idle') startCamera().catch(()=>{}); });
+
+requestAnimationFrame(loop);
+load();
+</script>
+</body>
+</html>
